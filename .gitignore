@@ -18,6 +18,7 @@ data/processed/*.npz
 artifacts/**/*.pt
 artifacts/**/*.pth
 artifacts/**/*.ckpt
+checkpoints/
 logs/
 
 *.log
@@ -29,3 +30,12 @@ logs/
 
 # Generated retrieval vector indexes (large, rebuildable)
 data/indexes/
+
+# Disposable row-level smoke-test exports
+artifacts/smoke_tests/
+
+# Prepared row-level exports and generated arrays
+data/processed/**/*.csv
+data/processed/**/*.parquet
+data/processed/**/*.jsonl
+data/processed/**/*.npy

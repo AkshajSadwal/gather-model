@@ -125,6 +125,8 @@ On test, 13,071 of 20,000 queries (65.36%) had a target video ID not seen in tra
 
 This is why both candidate sources are retained. The cohort Hit@K/MRR values stored in the final JSON are produced by the evaluator's default composite ranker score, not the selected `is_like` score; do not label those cohort ranking metrics as `is_like` metrics.
 
+The checkpoint paths above describe local artifacts. Model weights and generated vector indexes are excluded from this public repository; use the documented acquisition and rebuild steps to reproduce them.
+
 ## Data and evaluation caveats
 
 - Canonical prepared dataset: `1k_v3_catalog`; 10,381,632 train rows, 665,706 validation rows, and 665,707 test rows.
@@ -132,8 +134,10 @@ This is why both candidate sources are retained. The cohort Hit@K/MRR values sto
 - The split is time-ordered: older standard logs plus the first 80% of the newer log for training, then 10% validation, then 10% test.
 - Aggregate video-statistic features and random-exposure logs are excluded. Static user features are used as supplied; their exact as-of timestamps are not available.
 - The retrieval-pool and hybrid evaluators use 24-hour exposure windows. Their pool can contain exposures that occur later than an individual query within that same 24-hour window. This is optimistic versus strict point-in-time serving.
-- This is offline KuaiRand evaluation, not a live Instagram/Reels A/B test. KuaiRand video IDs are not media URLs from the target app.
+- These are offline KuaiRand evaluations, not a live Instagram/Reels A/B test. The model has not been validated against real Gather user data or live Gather traffic. KuaiRand video IDs are not media URLs from the target app.
 - The evaluation is single-target-per-query over a held-out positive. Production ranking must account for pagination, already-seen videos, availability, policy/safety filtering, freshness, deduplication, and repeated requests.
+- The [KuaiRand GitHub repository](https://github.com/chongminggao/KuaiRand) describes its dataset license as CC BY-SA 4.0, while the [Zenodo dataset record](https://zenodo.org/records/10439422) lists CC BY 4.0. Confirm the applicable terms with the dataset provider before redistributing the dataset or derived row-level records. Raw and prepared datasets are not included here.
+- This repository does not include a project license file.
 
 ## Setup
 
@@ -149,7 +153,7 @@ PYTHONPATH="$PWD" python scripts/check_environment.py
 PYTHONPATH="$PWD" pytest -q
 ```
 
-The last user-side test run on 2026-11-02 passed **97 tests**. Re-run tests after any source change.
+Run the current test suite with pytest -q. This cleanup does not treat an earlier run as validation of the current source revision.
 
 ## Rebuild / evaluate selected Model 1 index
 
