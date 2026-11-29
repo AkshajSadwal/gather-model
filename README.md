@@ -24,10 +24,10 @@ The previous pool-softmax V3 checkpoint `artifacts/retrieval/v3_full_seed42_12ep
 
 The Model 2 `best_model.pt` in the V3 warm-start run directory is the fine-tuned checkpoint, **not** the selected checkpoint. The selected file is the separately rebaselined `warmstart_v3_catalog_baseline.pt`.
 
-## Architecture and request flow
+## Offline hybrid evaluation flow
 
 ```text
-Reels request (user, tab/context, as-of time)
+Held-out query (user, tab/context, logged time)
         |
         +--> Model 1 user tower --> top-K video candidates
         |
@@ -41,10 +41,10 @@ Reels request (user, tab/context, as-of time)
                          |
                 sort by p(is_like)
                          |
-              apply serving filters / return page
+              measure held-out target rank
 ```
 
-The last three serving steps are not yet implemented as one API service. In particular, `model2_ranking/recommend_v2.py` still contains the older hand-weighted formula. An API integration must explicitly apply `p_is_like` (or call a shared scorer using that formula); do not assume the CLI's default score already matches the selected offline formula.
+The diagram describes the offline hybrid evaluator. The private Gather endpoint scores every item in the eligible slate supplied by Gather, without querying the KuaiRand index or adding author-affinity candidates. Its primary score is `p(is_like)`. The standalone recommendation CLI retains `legacy-weighted` as its default and offers `--score-mode is-like`.
 
 ### Model 1 — retrieval
 
@@ -96,6 +96,8 @@ The union of per-source top-K candidates also improved:
 
 On the 20,000-query validation run, the selected `is_like` formula had all-query Hit@100 **1.57%**; mean target percentile was **0.429** conditional on the target being retrieved (7,373 covered queries). `is_like` was selected for the top-100 objective. Adding follow/comment heads sometimes improved mean percentile, but did not show a reliable Hit@100 lift over `is_like` alone.
 
+A separate logged-impression validation audit reports mean AUC 0.862416 and like AUC 0.936515 on 665,706 rows. Its checkpoint is the recorded predecessor of the rebaselined ranker, with a different file hash. Its AUC and block NDCG use a different protocol from hybrid Hit@100. The later 15/20-epoch parallel run was not selected.
+
 ### Final held-out test
 
 The final evaluation used 20,000 test queries and was run after the scoring decision was frozen.
@@ -114,6 +116,8 @@ The final evaluation used 20,000 test queries and was run after the scoring deci
 
 The `is_like` percentile is conditional on the target being present in the candidate slate. Hit@100 is reported over all evaluated queries; a target that was not retrieved cannot be ranked into the top 100. See [Evaluation](docs/EVALUATION.md) for the full definitions and caveats.
 
+On the same test queries, the author-only slate recovered 21.24% and reached 2.215% Hit@100 with the like head. The hybrid had higher candidate recovery and a lower observed Hit@100. The slate widths differ. These figures do not establish an equal-budget winner.
+
 ### Cold-start split
 
 On test, 13,071 of 20,000 queries (65.36%) had a target video ID not seen in training. Candidate coverage was:
@@ -130,10 +134,10 @@ The checkpoint paths above describe local artifacts. Model weights and generated
 ## Data and evaluation caveats
 
 - Canonical prepared dataset: `1k_v3_catalog`; 10,381,632 train rows, 665,706 validation rows, and 665,707 test rows.
-- The V3 data has 1,001 users and 3,929,860 catalogue videos. It uses 36 categorical fields, 10 numeric fields, and 10 binary behavior targets.
+- The V3 metadata records 1,001 user and 3,929,860 video vocabulary slots, including OOV. The metadata-backed retrieval index covers 4,371,868 items. The prepared ranking data uses 36 categorical fields, 10 numeric fields, and 10 binary behavior targets.
 - The split is time-ordered: older standard logs plus the first 80% of the newer log for training, then 10% validation, then 10% test.
 - Aggregate video-statistic features and random-exposure logs are excluded. Static user features are used as supplied; their exact as-of timestamps are not available.
-- The retrieval-pool and hybrid evaluators use 24-hour exposure windows. Their pool can contain exposures that occur later than an individual query within that same 24-hour window. This is optimistic versus strict point-in-time serving.
+- The retrieval-pool and hybrid evaluators use 24-hour exposure windows. The recorded whole-window pools include later exposures. The optional prior-exposure replay requires earlier logged evidence, which is a conservative proxy for availability. Its effect on ranking has not been measured.
 - These are offline KuaiRand evaluations, not a live Instagram/Reels A/B test. The model has not been validated against real Gather user data or live Gather traffic. KuaiRand video IDs are not media URLs from the target app.
 - The evaluation is single-target-per-query over a held-out positive. Production ranking must account for pagination, already-seen videos, availability, policy/safety filtering, freshness, deduplication, and repeated requests.
 - The [KuaiRand GitHub repository](https://github.com/chongminggao/KuaiRand) describes its dataset license as CC BY-SA 4.0, while the [Zenodo dataset record](https://zenodo.org/records/10439422) lists CC BY 4.0. Confirm the applicable terms with the dataset provider before redistributing the dataset or derived row-level records. Raw and prepared datasets are not included here.
@@ -148,12 +152,12 @@ cd repository root
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 PYTHONPATH="$PWD" python scripts/check_environment.py
 PYTHONPATH="$PWD" pytest -q
 ```
 
-Run the current test suite with pytest -q. This cleanup does not treat an earlier run as validation of the current source revision.
+Run the current test suite with pytest -q. See `constraints-verified-windows.txt` for the Windows versions exercised on CPU with the installed CUDA wheel. This cleanup does not treat an earlier run as validation of the current source revision.
 
 ## Rebuild / evaluate selected Model 1 index
 

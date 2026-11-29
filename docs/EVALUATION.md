@@ -45,3 +45,9 @@ The top-level `ranker_reranking` and `same_candidate_random_baseline` objects in
 ## Test-set policy
 
 The final test report is frozen. Do not use it to choose new model architectures, score weights, thresholds, or candidate budgets. Any further changes must be tuned on training/validation data and evaluated on a newly defined future holdout or a live controlled experiment.
+
+## Optional prior-exposure replay
+
+The hybrid evaluator defaults to --candidate-policy whole-window to preserve the historical protocol. Select --candidate-policy prior-exposure and a new --output file to test strictly earlier exposure within the same split window. Exact-time exposures are excluded together. Precomputed training-history candidates at or after the earliest query are excluded for this replay, since split boundaries may share a timestamp. Model weights and supplied static user metadata are held fixed. The static snapshots' chronology remains unknown.
+
+All candidate sources use the same availability cutoff and catalogue order to resolve tied scores at the budget boundary. Targets without a prior exposure are counted as unavailable and as misses in all-query metrics. Report cohort sizes and actual candidate budgets along with conditional percentile. The option measures prior logged exposure as an availability proxy. It does not recover a complete point-in-time upload catalogue. The historical pool cap is unavailable in this mode so future candidates do not affect capped selection. Existing report paths are protected. Use validation for approved paired diagnostics and keep the selected held-out report frozen.

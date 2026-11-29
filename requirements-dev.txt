@@ -1,0 +1,3 @@
+-r requirements.txt
+-r requirements-serving.txt
+pytest>=9.2,<10

@@ -32,6 +32,9 @@ Bind the service to loopback/private backend networking. Never expose it publicl
 
 Missing artifacts, a hash/schema mismatch, or unavailable runtime leaves readiness COLD_START; the Node backend then uses cold_start_v1. The backend also verifies returned IDs against its already privacy-filtered candidate set.
 
+Scoring accepts at most 300 candidates and reads at most 2 MiB of JSON within five seconds. It validates the known feature keys, bounded categories and finite numeric ranges. Explicitly missing numeric values are accepted. Authentication runs before scoring request bodies are read. At most two requests per process may hold a body or await dispatch. One worker may infer at a time, and its slot is released when the worker finishes. Overflow returns HTTP 413 for a large body or 503 with MODEL_BUSY for overload. Gather retains its fallback. These limits are per process.
+
+
 ## Frozen artifacts and compatibility
 
 The selected files are loaded once, in evaluation mode with gradients disabled:
@@ -56,3 +59,7 @@ The selected Model 1 index metadata is validated against the checkpoint SHA-256,
 Local Windows runs (PyTorch 2.15.0+cu134, RTX 3050 available) measured 5.31-8.76 s startup and 20.76-77.47 ms warm CUDA inference for 250 candidates; CUDA peak allocation was 1,072 MiB. CPU fallback measured 3.23-3.58 s startup and 51.78-60.95 ms for 250 candidates, with 2,704 MiB peak process working set. These runs used comparable 250-candidate fixtures on the same machine but varied with runtime/GPU state; they are not Oracle ARM64 benchmarks.
 
 Do not retrain, fine-tune, rewrite, or overwrite the selected checkpoints, prepared KuaiRand data, or original index. Gather model training, offline evaluation, and promotion are separate future work after genuine first-party data meets readiness thresholds. A successful API/test run establishes pipeline behavior only, not recommendation quality.
+
+## Private artifact provisioning
+
+Record each selected file's trusted source, operator-approved SHA-256, expected dataset and feature fingerprint, and version. Keep the two checkpoints, prepared metadata/arrays, catalogue maps, reference index metadata/files and adapter vocabulary in read-only storage outside Git. Verify hashes against an independently trusted manifest before use. A digest checks file identity against the manifest. It cannot establish who made the file. Offline tools load only tensor-compatible checkpoint bundles. Provision a supported trusted bundle if a legacy file cannot be read. Continue to use COLD_START for unavailable or mismatched serving assets.
