@@ -23,6 +23,7 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
+from common.checkpoints import load_checkpoint
 from model1_retrieval.data import (
     PreparedSplit,
     build_validation_queries,
@@ -299,7 +300,7 @@ def main() -> int:
     if args.resume:
         if not latest_path.exists():
             raise FileNotFoundError(f"Cannot resume: {latest_path} does not exist")
-        saved = torch.load(latest_path, map_location="cpu", weights_only=False)
+        saved = load_checkpoint(latest_path, map_location="cpu")
         if int(saved.get("seed", -1)) != args.seed:
             raise ValueError("Resume seed differs from the checkpoint seed")
         if saved.get("dataset") != metadata.get("dataset"):
@@ -354,7 +355,7 @@ def main() -> int:
         restore_device_rng(saved, device)
         print(f"Resumed after completed epoch {start_epoch - 1}")
     elif args.init_from is not None:
-        saved = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        saved = load_checkpoint(args.init_from, map_location="cpu")
         if saved.get("dataset") != metadata.get("dataset"):
             raise ValueError("The --init-from checkpoint dataset does not match the selected prepared data")
         if saved.get("data_fingerprint") != schema_fingerprint:
@@ -637,7 +638,7 @@ def main() -> int:
 
     if not best_path.exists():
         raise RuntimeError("No best checkpoint was saved; inspect validation query construction and training logs")
-    best_checkpoint = torch.load(best_path, map_location="cpu", weights_only=False)
+    best_checkpoint = load_checkpoint(best_path, map_location="cpu")
     model.load_state_dict(best_checkpoint["model_state_dict"])
     final = {
         "status": "completed", "completed_at_utc": datetime.now(timezone.utc).isoformat(),

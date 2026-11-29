@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from sklearn.metrics import roc_auc_score
 from tqdm import tqdm
 
+from common.checkpoints import load_checkpoint
 from common.data_version import prepared_data_fingerprint, schema_fingerprint
 from model2_ranking.model_v2 import ReelsRankerV2
 
@@ -47,6 +48,8 @@ class SplitArrays:
 
     def __init__(self, path: Path):
         with np.load(path, allow_pickle=False) as data:
+            if any(name in data and not np.all(data[name] == 1) for name in ("label_mask", "watch_mask")):
+                raise ValueError("Legacy ranker training requires fully observed targets. Use the mask-aware Gather trainer for masked data.")
             # Keep categorical features in their compact stored dtype (normally int32).
             # ReelsRankerV2 casts each batch to long only when doing embedding lookups.
             self.categorical = torch.from_numpy(data["categorical"])
@@ -326,13 +329,13 @@ def main() -> None:
     resume_kind = None
     init_checkpoint = None
     if args.init_from is not None:
-        init_checkpoint = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        init_checkpoint = load_checkpoint(args.init_from, map_location="cpu")
     if args.resume:
         if latest_path.exists():
-            resume_checkpoint = torch.load(latest_path, map_location="cpu", weights_only=False)
+            resume_checkpoint = load_checkpoint(latest_path, map_location="cpu")
             resume_kind = "latest"
         elif best_path.exists():
-            resume_checkpoint = torch.load(best_path, map_location="cpu", weights_only=False)
+            resume_checkpoint = load_checkpoint(best_path, map_location="cpu")
             resume_kind = "best_only"
         else:
             raise FileNotFoundError(
@@ -600,7 +603,7 @@ def main() -> None:
     if not best_path.exists():
         raise FileNotFoundError(f"No best model checkpoint exists at {best_path}; no completed epoch was saved.")
 
-    checkpoint = torch.load(best_path, map_location=device, weights_only=False)
+    checkpoint = load_checkpoint(best_path, map_location=device)
     model.load_state_dict(checkpoint["model_state_dict"])
     if args.skip_test_eval:
         print("\nHeld-out TEST evaluation skipped by request. Use validation AUC for experiment selection.")
@@ -618,7 +621,7 @@ def main() -> None:
         print(f"  test_loss={test_loss:.4f}")
         for key, value in test_metrics.items():
             print(f"  {key}: {value:.4f}" if np.isfinite(value) else f"  {key}: unavailable")
-    final_checkpoint = torch.load(best_path, map_location="cpu", weights_only=False)
+    final_checkpoint = load_checkpoint(best_path, map_location="cpu")
     run_metadata.update({
         "status": "completed",
         "completed_at_utc": datetime.now(timezone.utc).isoformat(),

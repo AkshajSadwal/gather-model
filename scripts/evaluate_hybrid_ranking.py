@@ -15,10 +15,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from common.checkpoints import load_checkpoint
 from common.data_version import schema_fingerprint
 from common.eval_metrics import cluster_bootstrap_mean_ci
 from common.ranker_variants import build_score_variants, summarize_percentile, summarize_paired_variant, variant_score_matrix
-from common.pools import KnownPairs, WindowPools, load_row_times, window_ids
+from common.pools import KnownPairs, WindowPools, eligible_pool_columns, first_pool_exposures, load_row_times, window_ids
 from model1_retrieval.data import (
     build_video_catalog, data_fingerprint, item_catalog_indices, load_metadata as load_retrieval_metadata,
     load_split as load_retrieval_split, positive_rows,
@@ -104,9 +105,11 @@ def build_ranker_features(
     matched = np.zeros(len(positions), dtype=bool)
     matched[valid] = video_ids[positions[valid]] == raw_video_ids[valid]
     if not np.any(matched):
+        numeric_width = rank_metadata.get("num_numeric_features")
+        if numeric_width is None:
+            numeric_width = len(rank_metadata["numeric_features"])
         return (np.empty((0, 3 + user_cat.size + catalog_arrays["video_cat"].shape[1]), dtype=np.int64),
-                np.empty((0, int(rank_metadata["num_numeric_features"])), dtype=np.float32),
-                np.flatnonzero(matched))
+                np.empty((0, numeric_width), dtype=np.float32), np.flatnonzero(matched))
     selected = np.flatnonzero(matched)
     cat_idx = positions[selected] + 1
     model_video_idx = catalog_arrays["video_model_indices"][cat_idx]
@@ -259,6 +262,8 @@ def main() -> int:
     parser.add_argument("--allow-test", action="store_true")
     parser.add_argument("--queries", type=int, default=2000)
     parser.add_argument("--pool-hours", type=float, default=24.0)
+    parser.add_argument("--candidate-policy", choices=("whole-window", "prior-exposure"), default="whole-window",
+                        help="Use the historical window or require a strictly earlier exposure within that split window")
     parser.add_argument("--pool-cap", type=int, default=0)
     parser.add_argument("--query-block", type=int, default=64)
     parser.add_argument("--candidate-budget", type=int, default=1000,
@@ -266,13 +271,20 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=8192)
     parser.add_argument("--bootstrap", type=int, default=500)
     parser.add_argument("--seed", type=int, default=314159)
-    parser.add_argument("--output", default="reports/experiments/hybrid_ranker_validation.json")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
     if args.split == "test" and not args.allow_test:
         parser.error("Test split requires --allow-test; tune on validation first.")
     if args.queries < 1 or args.candidate_budget < 1 or args.batch_size < 1:
         parser.error("--queries, --candidate-budget and --batch-size must be positive")
+
+    strict_pool = args.candidate_policy == "prior-exposure"
+    if strict_pool and (args.output is None or args.pool_cap):
+        parser.error("Prior-exposure replay requires an explicit new --output and does not support --pool-cap.")
+    out = args.output or Path("reports/experiments/hybrid_ranker_validation.json")
+    if out.exists():
+        parser.error("Choose a new output path. Existing evaluation reports are preserved.")
 
     started = time.perf_counter()
     retrieval_dir = Path(args.retrieval_data_dir)
@@ -283,18 +295,16 @@ def main() -> int:
 
     retrieval_meta = load_retrieval_metadata(retrieval_dir)
     retrieval_fp = data_fingerprint(retrieval_dir)
-    retrieval_ckpt = torch.load(retrieval_model_path, map_location="cpu", weights_only=False)
     index_meta = json.loads((retrieval_index_dir / "index_metadata.json").read_text())
+    retrieval_ckpt = load_checkpoint(retrieval_model_path, map_location="cpu", expected_sha256=index_meta.get("checkpoint_sha256") or "")
     if retrieval_ckpt.get("data_fingerprint") != retrieval_fp or index_meta.get("data_fingerprint") != retrieval_fp:
         raise ValueError("Retrieval checkpoint/index do not match retrieval prepared data")
-    if index_meta.get("checkpoint_sha256") != sha256_file(retrieval_model_path):
-        raise ValueError("Retrieval index was built from a different checkpoint")
     catalog_maps_path = retrieval_dir / "catalog_maps.npz"
     if index_meta.get("catalog_maps_sha256") != (sha256_file(catalog_maps_path) if catalog_maps_path.exists() else None):
         raise ValueError("Retrieval index/catalog maps mismatch")
 
     rank_meta = json.loads((ranking_dir / "metadata.json").read_text())
-    rank_ckpt = torch.load(ranker_path, map_location="cpu", weights_only=False)
+    rank_ckpt = load_checkpoint(ranker_path, map_location="cpu")
     if rank_ckpt.get("dataset") != rank_meta.get("dataset"):
         raise ValueError("Ranker checkpoint and ranking prepared data belong to different datasets")
     saved_schema = rank_ckpt.get("schema_fingerprint")
@@ -359,6 +369,8 @@ def main() -> int:
     if rows.size > args.queries:
         rows = np.sort(rng.choice(rows, size=args.queries, replace=False))
     q = rows.size
+    if not q:
+        raise ValueError("No eligible evaluation queries in this split.")
     user_idx_retrieval = retrieval_split.categorical[rows, 0].astype(np.int64)
     target_catalog_idx = split_items[rows].astype(np.int64)
     query_windows = split_windows[rows]
@@ -397,7 +409,11 @@ def main() -> int:
             user_vectors[start:start + 1024] = retrieval_model.user_tower(u_cat, u_num).cpu().numpy()
     del retrieval_model
 
-    train_pos_rows, train_pos_weights = positive_rows(retrieval_train, retrieval_meta)
+    train_pos_rows, _ = positive_rows(retrieval_train, retrieval_meta)
+    if strict_pool:
+        # A boundary millisecond can straddle prepared splits. Exclude train history
+        # at or beyond the earliest replayed query, including equal-time rows.
+        train_pos_rows = train_pos_rows[train_times[train_pos_rows] < query_times.min()]
     n_items = n_catalog + 1
     known = KnownPairs(
         retrieval_train.categorical[train_pos_rows, 0], train_items[train_pos_rows],
@@ -420,6 +436,7 @@ def main() -> int:
     missing_ranker_catalog = np.zeros(q, dtype=np.int32)
     scored_candidates = np.zeros(q, dtype=np.int32)
     query_users_for_ci = raw_users.copy()
+    target_available = np.ones(q, dtype=bool)
     budget = args.candidate_budget
     # Same slates, several score formulas: the current hand-weighted sum, a sum that uses the
     # retrieval target's event weights, and every head on its own.
@@ -432,7 +449,12 @@ def main() -> int:
         pool = pools.get(int(window)).astype(np.int64)
         if args.pool_cap and pool.size > args.pool_cap:
             pool = np.random.default_rng(args.seed + int(window) + 1).choice(pool, size=args.pool_cap, replace=False)
-        pool = np.union1d(pool, target_catalog_idx[query_indices])
+        first_exposure = None
+        if strict_pool:
+            split_rows = np.flatnonzero(split_windows == window)
+            first_exposure = first_pool_exposures(pool, split_items[split_rows], split_times[split_rows])
+        else:
+            pool = np.union1d(pool, target_catalog_idx[query_indices])
         pool_embeddings = np.asarray(embeddings[pool - 1], dtype=np.float32)
         pool_authors = authors[pool]
         pos_cols = np.searchsorted(pool, target_catalog_idx[query_indices])
@@ -452,11 +474,13 @@ def main() -> int:
                 affinity.scores(int(u), pool_authors) for u in block_users
             ])
             for local, qi in enumerate(global_rows):
-                eligible_mask = ~valid_known[local].copy()
-                eligible_mask[int(block_pos_cols[local])] = True
-                eligible = np.flatnonzero(eligible_mask)
-                mcols = select_topk_columns(model_scores[local], eligible, budget)
-                acols = select_topk_columns(author_scores[local], eligible, budget, require_positive=True)
+                eligible, target_available[qi] = eligible_pool_columns(
+                    valid_known[local], int(block_pos_cols[local]), first_exposure, int(query_times[qi])
+                )
+                mcols = select_topk_columns(model_scores[local], eligible, budget, stable_ties=strict_pool)
+                acols = select_topk_columns(
+                    author_scores[local], eligible, budget, require_positive=True, stable_ties=strict_pool
+                )
                 union_cols = np.union1d(mcols, acols)
                 sets = {
                     "v3_only": mcols,
@@ -571,13 +595,26 @@ def main() -> int:
             "This evaluates an existing Model 2 checkpoint; it does not retrain the ranker.",
             "The same-candidate random baseline is the exact expectation under a uniform random permutation, conditional on the same scored candidate set and target coverage.",
             "Ranker-minus-random confidence intervals use paired per-query differences with user-cluster bootstrap.",
-            "The candidate pool is the 24-hour validation exposure window. It includes videos exposed later than an individual query within that window, so absolute coverage can be optimistic relative to point-in-time serving.",
+            ("Prior-exposure pools use only items exposed earlier in the same split window. "
+             "This is a conservative proxy for upload availability."
+             if strict_pool else
+             "Whole-window pools include exposures later than an individual query."),
             "Conditional percentile metrics include only queries whose target was retrieved into a slate with more than one candidate; read them together with unconditional candidate coverage.",
             "retrieval_target_weighted_sum uses the exact positive-event weights and short-view penalty from the retrieval target. is_hate is a hard exclusion in positive_rows, not an additive penalty, so its head is evaluated separately with reversed direction.",
             "Score formulas are sums of uncalibrated sigmoid outputs; the target-weighted sum is a diagnostic variant, not a calibrated expected-relevance estimate.",
             "The validation split is used for tuning. Run test once only after decisions are frozen.",
         ],
     }
+    report["candidate_policy"] = args.candidate_policy
+    if strict_pool:
+        report["target_availability"] = {
+            "eligible": int(target_available.sum()),
+            "excluded": int((~target_available).sum()),
+            "cold_start_excluded": int((cold & ~target_available).sum()),
+            "seen_id_excluded": int((~cold & ~target_available).sum()),
+            "denominator": "All sampled queries, including excluded targets",
+            "static_user_features": "Snapshot chronology unknown, held fixed for this candidate-policy comparison",
+        }
     report["score_variants"] = {
         "note": ("Same candidate sets, different Model 2 score formulas. mean_percentile is the target's "
                  "conditional position inside its candidate set (0 = first, 0.5 = random, 1 = last); "
@@ -621,9 +658,10 @@ def main() -> int:
                 },
             }
     report["elapsed_seconds"] = time.perf_counter() - started
-    out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(report, indent=2, allow_nan=True), encoding="utf-8")
+    with out.open("x", encoding="utf-8") as output:
+        json.dump(report, output, indent=2)
+        output.write("\n")
     print("\n=== Model 2 reranking results ===")
     for name, metrics in report["ranker_reranking"].items():
         print(f"{name:14s} coverage={metrics['coverage']:.3f} "

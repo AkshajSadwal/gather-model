@@ -183,3 +183,30 @@ class ReferenceLossTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_prior_exposure_policy_excludes_equal_future_and_unknown_targets():
+    from common.pools import eligible_pool_columns, first_pool_exposures
+    from scripts.evaluate_retrieval_pools import select_topk_columns
+
+    pool = np.array([11, 12, 13, 14])
+    first = first_pool_exposures(pool, np.array([11, 11, 12, 13, 0]), np.array([2, 8, 5, 6, 1]))
+    known = np.array([True, False, False, False])
+    scores = np.array([1.0, 5.0, 6.0, 7.0])
+    eligible, recovered = eligible_pool_columns(known, 0, first, 5)
+    assert recovered
+    assert select_topk_columns(scores, eligible, 2).tolist() == [0]
+    assert select_topk_columns(scores, eligible, 2, require_positive=True).tolist() == [0]
+    for target in (1, 2, 3):
+        eligible, recovered = eligible_pool_columns(known, target, first, 5)
+        assert not recovered and eligible.size == 0
+    legacy, recovered = eligible_pool_columns(known, 2)
+    assert recovered and legacy.tolist() == [1, 2, 3]
+
+
+def test_strict_pool_ties_use_catalogue_order_at_cutoff():
+    from scripts.evaluate_retrieval_pools import select_topk_columns
+
+    scores = np.array([3.0, 2.0, 2.0, 9.0])
+    result = select_topk_columns(scores, np.array([2, 1, 0]), 2, stable_ties=True)
+    assert result.tolist() == [0, 1]

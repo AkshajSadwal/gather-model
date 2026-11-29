@@ -33,6 +33,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from common.checkpoints import load_checkpoint
 from common.eval_metrics import (
     cluster_bootstrap_mean_ci, expected_rank_from_scores, recall_hits, reciprocal_ranks, relevance_gains,
 )
@@ -101,14 +102,12 @@ def main() -> int:
     metadata = load_metadata(data_dir)
     targets = list(metadata["binary_targets"])
     schema = data_fingerprint(data_dir)
-    checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
     index_metadata = json.loads((index_dir / "index_metadata.json").read_text(encoding="utf-8"))
+    checkpoint = load_checkpoint(model_path, map_location="cpu", expected_sha256=index_metadata.get("checkpoint_sha256") or "")
     if checkpoint.get("dataset") != metadata.get("dataset") or index_metadata.get("dataset") != metadata.get("dataset"):
         raise ValueError("Model, index and prepared dataset do not match")
     if checkpoint.get("data_fingerprint") != schema or index_metadata.get("data_fingerprint") != schema:
         raise ValueError("Prepared metadata/ID maps differ from the model or index; rebuild them for this data version")
-    if index_metadata.get("checkpoint_sha256") != sha256_file(model_path):
-        raise ValueError("This index was built from a different checkpoint. Rebuild it with model1_retrieval.build_index")
     catalog_map_path = data_dir / "catalog_maps.npz"
     current_catalog_hash = sha256_file(catalog_map_path) if catalog_map_path.exists() else None
     if index_metadata.get("catalog_maps_sha256") != current_catalog_hash:

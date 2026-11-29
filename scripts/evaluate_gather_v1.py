@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from sklearn.metrics import roc_auc_score
+from common.checkpoints import load_checkpoint
 from common.data_version import schema_fingerprint
 from model1_retrieval.model import TwoTowerRetrieval
 from model2_ranking.model_v2 import ReelsRankerV2
@@ -21,7 +22,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument("--data-dir",type=Path,required=True); p.add_argument("--retrieval",type=Path,required=True); p.add_argument("--ranking",type=Path,required=True); p.add_argument("--index-dir",type=Path,required=True); p.add_argument("--output",type=Path,required=True); p.add_argument("--max-queries",type=int,default=200); args=p.parse_args()
     meta=json.loads((args.data_dir/"metadata.json").read_text(encoding="utf-8")); fp=schema_fingerprint(args.data_dir)
     if meta.get("status")!="READY" or meta.get("schema_fingerprint") != json.loads((Path(__file__).resolve().parents[1]/"configs"/"gather_recommendation_schema_v1.json").read_text(encoding="utf-8"))["fingerprint"]: raise ValueError("Gather prepared data is not compatible/READY")
-    m1=torch.load(args.retrieval,map_location="cpu",weights_only=False); m2=torch.load(args.ranking,map_location="cpu",weights_only=False)
+    m1=load_checkpoint(args.retrieval,map_location="cpu"); m2=load_checkpoint(args.ranking,map_location="cpu")
     if m1.get("data_fingerprint")!=fp or m2.get("schema_fingerprint")!=meta["schema_fingerprint"]: raise ValueError("Checkpoint fingerprint mismatch")
     idx=json.loads((args.index_dir/"index_metadata.json").read_text(encoding="utf-8"))
     if idx.get("data_fingerprint")!=fp or idx.get("checkpoint_sha256")!=sha(args.retrieval): raise ValueError("Index/checkpoint fingerprint mismatch")

@@ -33,6 +33,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from common.checkpoints import load_checkpoint
 from common.eval_metrics import cluster_bootstrap_mean_ci
 from common.pools import (
     KnownPairs, WindowPools, expected_ranks_in_pool, load_row_times, percentile_from_ranks, window_ids,
@@ -122,7 +123,7 @@ def summarise(name: str, percentile: np.ndarray, ranks: np.ndarray, users: np.nd
 
 
 def select_topk_columns(scores: np.ndarray, eligible: np.ndarray, k: int,
-                        require_positive: bool = False) -> np.ndarray:
+                        require_positive: bool = False, *, stable_ties: bool = False) -> np.ndarray:
     """Select up to K pool-column indices; optionally omit zero/negative author scores."""
     eligible = np.asarray(eligible, dtype=np.int64)
     scores = np.asarray(scores)
@@ -133,6 +134,12 @@ def select_topk_columns(scores: np.ndarray, eligible: np.ndarray, k: int,
         return np.empty(0, dtype=np.int64)
     if keep == eligible.size:
         return eligible
+    if stable_ties:
+        eligible_scores = scores[eligible]
+        cutoff = np.partition(eligible_scores, -keep)[-keep]
+        preferred = eligible[eligible_scores > cutoff]
+        ties = np.sort(eligible[eligible_scores == cutoff])
+        return np.concatenate((preferred, ties[:keep - preferred.size]))
     local = np.argpartition(scores[eligible], -keep)[-keep:]
     return eligible[local]
 
@@ -258,14 +265,12 @@ def main() -> int:
     data_dir, model_path, index_dir = Path(args.data_dir), Path(args.model_path), Path(args.index_dir)
     metadata = load_metadata(data_dir)
     schema = data_fingerprint(data_dir)
-    checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
     index_metadata = json.loads((index_dir / "index_metadata.json").read_text(encoding="utf-8"))
+    checkpoint = load_checkpoint(model_path, map_location="cpu", expected_sha256=index_metadata.get("checkpoint_sha256") or "")
     if checkpoint.get("dataset") != metadata.get("dataset") or index_metadata.get("dataset") != metadata.get("dataset"):
         raise ValueError("Model, index and prepared dataset do not match")
     if checkpoint.get("data_fingerprint") != schema or index_metadata.get("data_fingerprint") != schema:
         raise ValueError("Prepared metadata/ID maps differ from the model or index; rebuild them for this data version")
-    if index_metadata.get("checkpoint_sha256") != sha256_file(model_path):
-        raise ValueError("This index was built from a different checkpoint. Rebuild it with model1_retrieval.build_index")
     catalog_map_path = data_dir / "catalog_maps.npz"
     if index_metadata.get("catalog_maps_sha256") != (sha256_file(catalog_map_path) if catalog_map_path.exists() else None):
         raise ValueError("The retrieval index was built from a different video catalogue map. Rebuild the index.")

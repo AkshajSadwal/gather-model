@@ -6,7 +6,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+from common.checkpoints import load_checkpoint
 from common.data_version import schema_fingerprint
+from common.ranker_variants import variant_score_matrix
 from model2_ranking.model_v2 import ReelsRankerV2
 
 SCORE_WEIGHTS={"is_click":0.15,"is_like":0.60,"is_follow":0.75,"is_comment":0.65,
@@ -16,6 +18,20 @@ SCORE_WEIGHTS={"is_click":0.15,"is_like":0.60,"is_follow":0.75,"is_comment":0.65
 def find_index(sorted_values, value):
     idx=int(np.searchsorted(sorted_values,value))
     return idx+1 if idx<len(sorted_values) and int(sorted_values[idx])==int(value) else 0
+
+
+def recommendation_scores(probabilities, targets, mode):
+    if mode == "is-like":
+        if "is_like" not in targets:
+            raise ValueError("Selected score requires an is_like head.")
+        _, scores = variant_score_matrix(probabilities, targets, {"head:is_like": {"is_like": 1.0}})
+        return scores[:, 0]
+    # Retain the legacy accumulation order and float32 behavior.
+    scores = np.zeros(len(probabilities), dtype=np.float32)
+    for label, weight in SCORE_WEIGHTS.items():
+        if label in targets:
+            scores += weight * probabilities[:, targets.index(label)]
+    return scores
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -28,6 +44,8 @@ def main():
     p.add_argument("--candidate-file",default=None,help="Optional CSV of raw video_id candidates from Model 1 retrieval; omit to score the full metadata-backed catalogue")
     p.add_argument("--as-of-ms",type=int,default=None,help="UTC timestamp in milliseconds for freshness/video-age features; defaults to current UTC time")
     p.add_argument("--output",default="")
+    p.add_argument("--score-mode", choices=("legacy-weighted", "is-like"), default="legacy-weighted",
+                        help="Keep legacy weighted ranking, or use the selected like head.")
     args=p.parse_args(); data_dir=Path(args.data_dir)
     metadata=json.loads((data_dir/"metadata.json").read_text(encoding="utf-8"))
     maps=np.load(data_dir/"id_maps.npz",allow_pickle=False)
@@ -59,7 +77,7 @@ def main():
     else:
         device = torch.device("cpu")
     print(f"Inference device: {device}")
-    checkpoint=torch.load(args.model_path,map_location=device,weights_only=False)
+    checkpoint=load_checkpoint(args.model_path,map_location=device)
     if checkpoint.get("dataset") != metadata.get("dataset"):
         raise ValueError("Ranking checkpoint dataset does not match the selected prepared dataset")
     checkpoint_schema = checkpoint.get("schema_fingerprint")
@@ -118,9 +136,7 @@ def main():
             logits, watch_pred_log = model(torch.from_numpy(cat).to(device),torch.from_numpy(numeric.astype(np.float32)).to(device))
             probs=torch.sigmoid(logits).cpu().numpy(); labels=checkpoint["binary_targets"]
             predicted_watch_seconds = torch.expm1(torch.clamp(watch_pred_log, min=0.0)).cpu().numpy().reshape(-1)
-            score=np.zeros(len(raw_ids),dtype=np.float32)
-            for label,w in SCORE_WEIGHTS.items():
-                if label in labels: score += w*probs[:,labels.index(label)]
+            score = recommendation_scores(probs, labels, args.score_mode)
             frame=pd.DataFrame({"video_id":raw_ids.astype(np.int64),"score":score,
                                 "predicted_watch_time_seconds":predicted_watch_seconds})
             for j,label in enumerate(labels): frame[f"p_{label}"]=probs[:,j]

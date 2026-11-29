@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from common.checkpoints import load_checkpoint
 from common.eval_metrics import relevance_gains
 from common.retrieval_eval import rank_against_catalog, score_tolerance
 from model1_retrieval.data import (
@@ -175,14 +176,12 @@ def main() -> int:
     data_dir, model_path, index_dir = Path(args.data_dir), Path(args.model_path), Path(args.index_dir)
     metadata = load_metadata(data_dir)
     schema = data_fingerprint(data_dir)
-    checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
     index_meta = json.loads((index_dir / "index_metadata.json").read_text(encoding="utf-8"))
+    checkpoint = load_checkpoint(model_path, map_location="cpu", expected_sha256=index_meta.get("checkpoint_sha256") or "")
     if checkpoint.get("dataset") != metadata.get("dataset") or index_meta.get("dataset") != metadata.get("dataset"):
         raise ValueError("Model, index and prepared dataset do not match")
     if checkpoint.get("data_fingerprint") != schema or index_meta.get("data_fingerprint") != schema:
         raise ValueError("Model/index data fingerprint does not match prepared data")
-    if index_meta.get("checkpoint_sha256") != sha256_file(model_path):
-        raise ValueError("Index was not built from the supplied checkpoint")
     catalog_map = data_dir / "catalog_maps.npz"
     catalog_hash = sha256_file(catalog_map) if catalog_map.exists() else None
     if index_meta.get("catalog_maps_sha256") != catalog_hash:

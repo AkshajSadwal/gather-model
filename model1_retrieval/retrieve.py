@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from common.checkpoints import load_checkpoint
 from model1_retrieval.data import data_fingerprint, load_metadata, user_features_from_raw_id
 from model1_retrieval.model import TwoTowerRetrieval
 
@@ -41,8 +42,8 @@ def main() -> int:
     data_dir, model_path, index_dir = Path(args.data_dir), Path(args.model_path), Path(args.index_dir)
     metadata = load_metadata(data_dir)
     schema_fingerprint = data_fingerprint(data_dir)
-    model_checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
     index_metadata = json.loads((index_dir / "index_metadata.json").read_text(encoding="utf-8"))
+    model_checkpoint = load_checkpoint(model_path, map_location="cpu", expected_sha256=index_metadata.get("checkpoint_sha256") or "")
     catalog_map_path = data_dir / "catalog_maps.npz"
     current_catalog_hash = sha256_file(catalog_map_path) if catalog_map_path.exists() else None
     if index_metadata.get("catalog_maps_sha256") != current_catalog_hash:
@@ -51,8 +52,6 @@ def main() -> int:
         raise ValueError("Model, index, and prepared dataset do not match")
     if index_metadata.get("data_fingerprint") != schema_fingerprint or model_checkpoint.get("data_fingerprint") != schema_fingerprint:
         raise ValueError("Prepared metadata/ID maps differ from the model/index. Rebuild the retrieval model and index for this data version.")
-    if index_metadata.get("checkpoint_sha256") != sha256_file(model_path):
-        raise ValueError("This index was built from a different checkpoint. Rebuild it with model1_retrieval.build_index.")
 
     embeddings = np.load(index_dir / index_metadata["files"]["embeddings"], mmap_mode="r")
     video_ids = np.load(index_dir / index_metadata["files"]["video_ids"], mmap_mode="r", allow_pickle=False)

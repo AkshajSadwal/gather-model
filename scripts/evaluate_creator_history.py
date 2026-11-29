@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from common.checkpoints import load_checkpoint
 from common.creator_history import CreatorHistoryIndex
 from common.data_version import prepared_data_fingerprint, schema_fingerprint
 from common.eval_metrics import cluster_bootstrap_mean_ci
@@ -171,14 +172,12 @@ def run(args: argparse.Namespace) -> dict:
 
     metadata = load_metadata(data_dir)
     schema = data_fingerprint(data_dir)
-    checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
     index_meta = json.loads((index_dir / "index_metadata.json").read_text(encoding="utf-8"))
+    checkpoint = load_checkpoint(model_path, map_location="cpu", expected_sha256=index_meta.get("checkpoint_sha256") or "")
     if checkpoint.get("dataset") != metadata.get("dataset") or index_meta.get("dataset") != metadata.get("dataset"):
         raise ValueError("Model, index and prepared dataset do not match")
     if checkpoint.get("data_fingerprint") != schema or index_meta.get("data_fingerprint") != schema:
         raise ValueError("Prepared metadata/ID maps differ from model or index")
-    if index_meta.get("checkpoint_sha256") != sha256_file(model_path):
-        raise ValueError("Retrieval index was built from a different checkpoint")
     catalog_map_path = data_dir / "catalog_maps.npz"
     if index_meta.get("catalog_maps_sha256") != (sha256_file(catalog_map_path) if catalog_map_path.exists() else None):
         raise ValueError("Retrieval index was built from a different catalogue map")

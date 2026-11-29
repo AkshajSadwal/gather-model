@@ -1,13 +1,17 @@
 """Prepare versioned, temporal Gather recommendation splits without fabricating examples."""
 from __future__ import annotations
-import argparse, hashlib, json, sys
+import argparse, hashlib, json, re, sys
+from bisect import bisect_left
 from collections import Counter
 from datetime import datetime, timezone
+from json import JSONDecodeError
 from pathlib import Path
 from typing import Any
 import numpy as np
 
-LABEL_SCHEMA = "gather-labels-v1"
+LEGACY_EXPORT = ("gather-labels-v1", None)
+SCOPED_EXPORT = ("gather-labels-v2", "gather-export-v2")
+PSEUDONYM = re.compile(r"[0-9a-f]{32}")
 SCHEMA = "gather-reco-v1"
 POSITIVE = {"LIKE", "CREATOR_FOLLOW", "COMMENT", "SHARE"}
 DEFAULTS = {"min_users": 100, "min_impressions": 10000, "min_positive_rows": 1000, "min_reels": 100, "min_creators": 20, "min_coverage_days": 14}
@@ -26,17 +30,45 @@ def row_features(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     numeric = {**row["userFeatures"]["numeric"], **row["reelFeatures"]["numeric"]}
     return categorical, numeric
 
+def export_version(row: dict[str, Any]) -> tuple[Any, Any]:
+    return row.get("labelSchemaVersion"), row.get("idSchemaVersion")
+
+
+def valid_scoped_ids(row: dict[str, Any]) -> bool:
+    keys = [row.get(name) for name in ("impressionKey", "requestKey", "viewerKey", "reelKey")]
+    creator = row.get("creatorKey")
+    if creator is not None:
+        keys.append(creator)
+    if not all(isinstance(key, str) and PSEUDONYM.fullmatch(key) for key in keys):
+        return False
+    try:
+        user, reel = (row[name]["categorical"] for name in ("userFeatures", "reelFeatures"))
+        return (
+            user["user_id"] == row["viewerKey"] and "user_id" not in reel
+            and reel["reel_id"] == row["reelKey"] and "reel_id" not in user
+            and reel["video:creator_id"] == (creator or "__MISSING__") and "video:creator_id" not in user
+        )
+    except (KeyError, TypeError):
+        return False
+
+
 def invalid_label_rows(rows: list[dict[str, Any]], target_names: list[str]) -> int:
     invalid = 0
     for row in rows:
         labels, available = row.get("labels"), row.get("labelsAvailable")
         if not isinstance(labels, dict) or not isinstance(available, dict) or any(name not in labels or name not in available for name in target_names):
             invalid += 1; continue
-        for name in target_names:
-            if available[name] and (labels[name] not in (0, 1, 0.0, 1.0)):
-                invalid += 1; break
+        if any(type(available[name]) is not bool or (
+            available[name] and labels[name] not in (0, 1)
+        ) for name in target_names):
+            invalid += 1
+            continue
+        watch_available = row.get("watchLabelAvailable")
         watch = row.get("watchLogSeconds")
-        if row.get("watchLabelAvailable") and (not isinstance(watch, (int, float)) or not np.isfinite(watch) or watch < 0): invalid += 1
+        if type(watch_available) is not bool or (
+            watch_available and (type(watch) not in (int, float) or not 0 <= watch < float("inf"))
+        ):
+            invalid += 1
     return invalid
 def write_model_arrays(splits: dict[str, list[dict[str, Any]]], output_dir: Path, manifest: dict[str, Any], schema_fingerprint: str, source_sha256: str) -> dict[str, Any]:
     cat_names, numeric_names = manifest["categoricalFeatures"], manifest["numericFeatures"]
@@ -69,7 +101,7 @@ def write_model_arrays(splits: dict[str, list[dict[str, Any]]], output_dir: Path
             values = row["labels"]
             labels.append([float(values.get(name, 0)) if available.get(name, False) else 0.0 for name in target_names])
             masks.append([1.0 if available.get(name, False) else 0.0 for name in target_names])
-            watches.append(float(row.get("watchLogSeconds") or 0.0))
+            watches.append(float(row["watchLogSeconds"]) if row["watchLabelAvailable"] else 0.0)
             watch_masks.append(1.0 if row.get("watchLabelAvailable") else 0.0)
             catalog_indices.append(vocabularies["reel_id"].get(row["reelKey"], 0))
             times.append(int(parse_time(row["servedAt"]).timestamp() * 1000))
@@ -113,7 +145,7 @@ def write_model_arrays(splits: dict[str, list[dict[str, Any]]], output_dir: Path
     np.savez_compressed(output_dir / "id_maps.npz", user_ids=np.arange(1, len(user_keys) + 1, dtype=np.int64), video_ids=np.arange(1, len(reel_keys) + 1, dtype=np.int64), tab_ids=np.asarray([1], dtype=np.int64), user_cat_by_index=user_cat, video_cat_by_index=catalog_cats, user_numeric_by_index=user_numeric, video_duration_seconds_by_index=duration, video_width_by_index=creator_followers, video_height_by_index=media_bytes, video_upload_ms_by_index=np.zeros(len(reel_keys) + 1, dtype=np.int64))
     mappings = {"schemaVersion": SCHEMA, "schemaFingerprint": schema_fingerprint, "categoricalVocabularies": vocabularies, "userIdToIndex": user_id_to_index, "reelIdToIndex": reel_id_to_index, "creatorIdToIndex": vocabularies["video:creator_id"], "indexToReelId": {str(index): key for key, index in reel_id_to_index.items()}}
     (output_dir / "feature_mappings.json").write_text(json.dumps(mappings, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
-    metadata = {"model_version": 1, "dataset": "gather_v1", "schema_version": SCHEMA, "schema_fingerprint": schema_fingerprint, "prepared_data_fingerprint": source_sha256, "num_users": len(user_keys) + 1, "num_videos": len(reel_keys) + 1, "num_tabs": 2, "categorical_features": cat_names, "categorical_sizes": [len(vocabularies[name]) + 1 for name in cat_names], "numeric_features": numeric_names, "numeric_mean": numeric_mean, "numeric_std": numeric_std, "numeric_medians": numeric_medians, "binary_targets": target_names, "user_categorical_features": cat_names[3:29], "video_categorical_features": cat_names[29:36], "split_policy": "chronological 80/10/10; vocabularies and numeric statistics fit on train only", "train_rows": len(splits["train"]), "validation_rows": len(splits["validation"]), "test_rows": len(splits["test"]), "id_zero_policy": "OOV and missing index 0"}
+    metadata = {"model_version": 1, "dataset": "gather_v1", "schema_version": SCHEMA, "schema_fingerprint": schema_fingerprint, "prepared_data_fingerprint": source_sha256, "num_users": len(user_keys) + 1, "num_videos": len(reel_keys) + 1, "num_tabs": 2, "categorical_features": cat_names, "categorical_sizes": [len(vocabularies[name]) + 1 for name in cat_names], "numeric_features": numeric_names, "numeric_mean": numeric_mean, "numeric_std": numeric_std, "numeric_medians": numeric_medians, "binary_targets": target_names, "user_categorical_features": cat_names[3:29], "video_categorical_features": cat_names[29:36], "split_policy": "chronological approximately 80/10/10; equal timestamps stay together; transforms fit on train only", "train_rows": len(splits["train"]), "validation_rows": len(splits["validation"]), "test_rows": len(splits["test"]), "id_zero_policy": "OOV and missing index 0"}
     return metadata
 
 def main() -> int:
@@ -127,13 +159,39 @@ def main() -> int:
     with args.input.open(encoding="utf-8") as source:
         for line in source:
             digest.update(line.encode("utf-8"))
-            if line.strip(): rows.append(json.loads(line))
-    rows.sort(key=lambda row: (parse_time(row["servedAt"]), row.get("requestId", ""), row.get("reelKey", "")))
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except (JSONDecodeError, RecursionError):
+                parser.error("Invalid JSONL export row.")
+            if not isinstance(row, dict):
+                parser.error("Each export row must be an object.")
+            rows.append(row)
+    try:
+        rows.sort(key=lambda row: (
+            parse_time(row["servedAt"]), str(row.get("requestKey") or row.get("requestId") or ""),
+            str(row.get("reelKey", "")), str(row.get("impressionKey", "")),
+        ))
+        times = [parse_time(row["servedAt"]) for row in rows]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        parser.error("Export rows require comparable servedAt timestamps.")
+    if times and any(time.tzinfo is None for time in times):
+        parser.error("Export timestamps require a time zone.")
+    version = export_version(rows[0]) if rows else (None, None)
+    matching_version = version in (LEGACY_EXPORT, SCOPED_EXPORT) and all(
+        export_version(row) == version and row.get("schemaVersion") == SCHEMA for row in rows
+    )
+    scoped_ids_valid = not matching_version or version != SCOPED_EXPORT or all(map(valid_scoped_ids, rows))
     users = {r.get("viewerKey") for r in rows if r.get("viewerKey")}
     reels = {r.get("reelKey") for r in rows if r.get("reelKey")}
     creators = {r.get("creatorKey") for r in rows if r.get("creatorKey")}
-    positives = sum(bool(POSITIVE.intersection(r.get("actions") or [])) for r in rows)
-    times = sorted(parse_time(r["servedAt"]) for r in rows if r.get("servedAt"))
+    positives = sum(bool(POSITIVE.intersection(r["actions"])) for r in rows if isinstance(r.get("actions"), list)
+                    and all(isinstance(action, str) for action in r["actions"]))
+    train_end, valid_end = int(len(rows) * .8), int(len(rows) * .9)
+    if times:
+        train_end = bisect_left(times, times[train_end])
+        valid_end = bisect_left(times, times[valid_end])
     coverage = (times[-1] - times[0]).total_seconds() / 86400 if len(times) > 1 else 0
     manifest = json.loads((Path(__file__).resolve().parents[1] / "configs" / "gather_recommendation_schema_v1.json").read_text(encoding="utf-8"))
     manifest_payload = dict(manifest)
@@ -142,15 +200,18 @@ def main() -> int:
     required_features = set(manifest["categoricalFeatures"]) | set(manifest["numericFeatures"])
     missing_feature_fields = sum(len(required_features - (flatten_keys(r.get("userFeatures")) | flatten_keys(r.get("reelFeatures")))) for r in rows)
     missing_snapshots = sum(not isinstance(r.get("userFeatures"), dict) or not isinstance(r.get("reelFeatures"), dict) for r in rows)
-    labels = Counter(label for row in rows for label, available in (row.get("labelsAvailable") or {}).items() if available)
+    labels = Counter(label for row in rows if isinstance(row.get("labelsAvailable"), dict)
+                     for label, available in row["labelsAvailable"].items() if available is True)
     invalid_labels = invalid_label_rows(rows, manifest["ranking"]["binaryTargets"])
-    checks = {"label_values": invalid_labels == 0, "users": len(users) >= args.min_users, "impressions": len(rows) >= args.min_impressions, "positive_rows": positives >= args.min_positive_rows, "reels": len(reels) >= args.min_reels, "creators": len(creators) >= args.min_creators, "time_coverage": coverage >= args.min_coverage_days, "snapshots": missing_snapshots == 0 and missing_feature_fields == 0, "schema": expected_schema_fingerprint == actual_schema_fingerprint and all(r.get("labelSchemaVersion") == LABEL_SCHEMA and r.get("schemaVersion") == SCHEMA for r in rows)}
-    report = {"status": "READY" if all(checks.values()) else "NOT_READY", "checks": checks, "rows": len(rows), "users": len(users), "reels": len(reels), "creators": len(creators), "positive_rows": positives, "coverage_days": round(coverage, 2), "rows_missing_snapshots": missing_snapshots, "missing_feature_fields": missing_feature_fields, "invalid_label_rows": invalid_labels, "feature_schema_version": manifest["schemaVersion"], "feature_schema_fingerprint": actual_schema_fingerprint, "label_rows_available": dict(labels), "source_sha256": digest.hexdigest(), "schema_version": SCHEMA, "label_schema_version": LABEL_SCHEMA}
+    if matching_version and version == SCOPED_EXPORT and invalid_labels == 0:
+        positives = sum(any(row["labelsAvailable"][label] and row["labels"][label] == 1
+                            for label in ("is_like", "is_follow", "is_comment", "is_forward")) for row in rows)
+    checks = {"label_values": invalid_labels == 0, "users": len(users) >= args.min_users, "impressions": len(rows) >= args.min_impressions, "positive_rows": positives >= args.min_positive_rows, "reels": len(reels) >= args.min_reels, "creators": len(creators) >= args.min_creators, "time_coverage": coverage >= args.min_coverage_days, "snapshots": missing_snapshots == 0 and missing_feature_fields == 0, "schema": expected_schema_fingerprint == actual_schema_fingerprint and matching_version, "scoped_ids": scoped_ids_valid, "nonempty_temporal_splits": 0 < train_end < valid_end < len(rows)}
+    report = {"status": "READY" if all(checks.values()) else "NOT_READY", "checks": checks, "rows": len(rows), "users": len(users), "reels": len(reels), "creators": len(creators), "positive_rows": positives, "coverage_days": round(coverage, 2), "rows_missing_snapshots": missing_snapshots, "missing_feature_fields": missing_feature_fields, "invalid_label_rows": invalid_labels, "feature_schema_version": manifest["schemaVersion"], "feature_schema_fingerprint": actual_schema_fingerprint, "label_rows_available": dict(labels), "source_sha256": digest.hexdigest(), "schema_version": SCHEMA, "label_schema_version": version[0], "id_schema_version": version[1]}
     if not all(checks.values()):
         print(json.dumps(report, sort_keys=True)); return 2
     if args.output_dir.exists() and any(args.output_dir.iterdir()):
         raise FileExistsError(f"Refusing to overwrite non-empty dataset directory: {args.output_dir}")
-    train_end, valid_end = int(len(rows) * .8), int(len(rows) * .9)
     splits = {"train": rows[:train_end], "validation": rows[train_end:valid_end], "test": rows[valid_end:]}
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for name, split in splits.items():

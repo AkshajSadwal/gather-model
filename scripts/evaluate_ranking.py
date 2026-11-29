@@ -26,6 +26,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from common.checkpoints import load_checkpoint
 from common.data_version import schema_fingerprint
 from common.eval_metrics import relevance_gains
 from common.ranking_eval import evaluate_ranking_predictions
@@ -99,7 +100,7 @@ def main() -> int:
     device = choose_device()
     print(f"Device: {device}")
 
-    checkpoint = torch.load(args.model_path, map_location="cpu", weights_only=False)
+    checkpoint = load_checkpoint(args.model_path, map_location="cpu")
     if checkpoint.get("dataset") != metadata.get("dataset"):
         raise ValueError("Checkpoint dataset does not match the prepared data")
     saved_schema = checkpoint.get("schema_fingerprint")

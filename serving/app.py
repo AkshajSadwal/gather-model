@@ -2,23 +2,27 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import math
 import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import BoundedSemaphore
 from typing import Any
 
 import numpy as np
 import torch
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from common.data_version import prepared_data_fingerprint, schema_fingerprint
 from model1_retrieval.model import TwoTowerRetrieval
 from model2_ranking.model_v2 import ReelsRankerV2
+from serving.features import FeatureSnapshot
+from serving.request_limits import RecommendationLimits, overload_detail, valid_service_token
 from serving.gather_kuairand_adapter import (
     ADAPTER_VERSION,
     CATEGORICAL_ORDER,
@@ -46,6 +50,16 @@ ADAPTER_VOCAB_PATH = Path(os.getenv("REELS_RECOMMENDER_ADAPTER_VOCAB", str(Path(
 started = time.monotonic()
 
 app = FastAPI(title="Gather KuaiRand Zero-shot Recommender", version=MODE)
+app.add_middleware(RecommendationLimits)
+inference_slots = BoundedSemaphore(1)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request, _error):
+    # Do not reflect arbitrarily large or non-finite feature input in validation errors.
+    return JSONResponse(status_code=422, content={
+        "detail": {"code": "INVALID_RECOMMENDATION_INPUT", "message": "Invalid recommendation request."}
+    })
 
 
 class Candidate(BaseModel):
@@ -53,7 +67,7 @@ class Candidate(BaseModel):
     creatorId: str = Field(min_length=1, max_length=64)
     reelKey: str = Field(min_length=1, max_length=64)
     candidateSource: str = Field(default="EXPLORE", max_length=32)
-    features: dict[str, Any] = Field(default_factory=dict)
+    features: FeatureSnapshot = Field(default_factory=dict)
 
 
 class RecommendationRequest(BaseModel):
@@ -62,13 +76,12 @@ class RecommendationRequest(BaseModel):
     userKey: str = Field(min_length=1, max_length=64)
     featureSchemaVersion: str = Field(min_length=1, max_length=64)
     featureSchemaFingerprint: str = Field(min_length=64, max_length=64)
-    userFeatures: dict[str, Any] = Field(default_factory=dict)
+    userFeatures: FeatureSnapshot = Field(default_factory=dict)
     candidates: list[Candidate] = Field(max_length=300)
 
 
 def require_service_token(value: str | None) -> None:
-    expected = os.getenv("REELS_RECOMMENDER_TOKEN", "")
-    if not expected or not value or not hmac.compare_digest(value, f"Bearer {expected}"):
+    if not valid_service_token(value):
         raise HTTPException(
             status_code=401,
             detail={"code": "SERVICE_AUTH_REQUIRED", "message": "Service authentication failed."},
@@ -372,13 +385,19 @@ def recommendations(
             status_code=409,
             detail={"code": "FEATURE_SCHEMA_MISMATCH", "mode": MODE, "items": []},
         )
-    runtime.load()
-    if not runtime.ready:
-        raise HTTPException(
-            status_code=503,
-            detail={"code": "MODEL_NOT_READY", "status": "COLD_START", "requestId": request.requestId, "items": []},
-        )
+    # Hold the permit in this worker until it actually completes, including after a disconnect.
+    if not inference_slots.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail=overload_detail())
     try:
-        return runtime.recommend(request)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail={"code": "INVALID_RECOMMENDATION_INPUT", "message": str(exc)}) from exc
+        runtime.load()
+        if not runtime.ready:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "MODEL_NOT_READY", "status": "COLD_START", "requestId": request.requestId, "items": []},
+            )
+        try:
+            return runtime.recommend(request)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail={"code": "INVALID_RECOMMENDATION_INPUT", "message": str(exc)}) from exc
+    finally:
+        inference_slots.release()

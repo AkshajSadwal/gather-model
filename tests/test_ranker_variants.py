@@ -75,3 +75,20 @@ class RankerVariantTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_cli_score_modes_match_selected_and_legacy_formulas():
+    import torch
+    from model2_ranking.recommend_v2 import recommendation_scores
+
+    targets = ["is_click", "is_like", "is_hate"]
+    logits = torch.tensor([[0.0, 1.5, -1.0], [2.0, -1.5, 0.0]])
+    probabilities = torch.sigmoid(logits).numpy()
+    assert np.allclose(
+        recommendation_scores(probabilities, targets, "is-like"),
+        torch.sigmoid(logits[:, 1]).numpy(),
+    )
+    assert np.allclose(
+        recommendation_scores(probabilities, targets, "legacy-weighted"),
+        0.15 * probabilities[:, 0] + 0.60 * probabilities[:, 1] - 2.00 * probabilities[:, 2],
+    )

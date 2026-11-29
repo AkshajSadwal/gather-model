@@ -93,3 +93,15 @@ class HybridRankingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_prior_exposure_empty_slate_uses_prepared_numeric_feature_width():
+    from scripts.evaluate_hybrid_ranking import build_ranker_features
+
+    cat, numeric, positions = build_ranker_features(
+        np.array([], dtype=np.int64), 5, 1, 1,
+        np.zeros(2, dtype=np.int32), np.zeros(3, dtype=np.float32),
+        {"video_ids": np.array([1]), "video_cat": np.zeros((2, 2), dtype=np.int32)},
+        {"numeric_features": ["one", "two", "three"]},
+    )
+    assert cat.shape == (0, 7) and numeric.shape == (0, 3) and positions.size == 0

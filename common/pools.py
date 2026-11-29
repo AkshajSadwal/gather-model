@@ -28,6 +28,26 @@ def window_ids(time_ms: np.ndarray, origin_ms: int, window_hours: float) -> np.n
     return np.floor_divide(shifted, window_ms).astype(np.int64)
 
 
+def first_pool_exposures(pool: np.ndarray, items: np.ndarray, times: np.ndarray) -> np.ndarray:
+    """First recorded exposure of each item in a sorted unique window pool."""
+    first = np.full(pool.size, np.iinfo(np.int64).max, dtype=np.int64)
+    present = items > 0
+    np.minimum.at(first, np.searchsorted(pool, items[present]), times[present])
+    return first
+
+
+def eligible_pool_columns(known: np.ndarray, target_col: int,
+                          first_exposure: np.ndarray | None = None,
+                          query_time: int = 0) -> tuple[np.ndarray, bool]:
+    """Apply the same history and timestamp constraints to every candidate source."""
+    eligible = ~known
+    # The historical repeat-target exception still requires proven prior exposure.
+    eligible[target_col] = True
+    if first_exposure is not None:
+        eligible &= first_exposure < query_time
+    return np.flatnonzero(eligible), bool(eligible[target_col])
+
+
 class WindowPools:
     """Unique items exposed in each time window, stored as CSR arrays."""
 

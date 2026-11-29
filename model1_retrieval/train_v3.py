@@ -38,6 +38,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
+from common.checkpoints import load_checkpoint
 from common.data_version import prepared_data_fingerprint
 from common.pools import (
     KnownPairs, WindowPools, build_softmax_batch, expected_ranks_in_pool, load_row_times,
@@ -273,7 +274,7 @@ def main() -> int:
     if args.resume:
         if not latest_path.exists():
             raise FileNotFoundError(f"Cannot resume: {latest_path} does not exist")
-        saved = torch.load(latest_path, map_location="cpu", weights_only=False)
+        saved = load_checkpoint(latest_path, map_location="cpu")
         if int(saved.get("seed", -1)) != args.seed or saved.get("prepared_data_fingerprint") != prepared_fingerprint:
             raise ValueError("Resume needs the same seed and the same prepared data")
         saved_resume_config = dict(saved.get("resume_config", {}))
@@ -294,7 +295,7 @@ def main() -> int:
         restore_device_rng(saved, device)
         print(f"Resumed after completed epoch {start_epoch - 1}")
     elif args.init_from is not None:
-        source = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        source = load_checkpoint(args.init_from, map_location="cpu")
         if source.get("prepared_data_fingerprint") != prepared_fingerprint:
             raise ValueError("The --init-from checkpoint was trained on different prepared data")
         if source.get("data_fingerprint") != schema_fingerprint:

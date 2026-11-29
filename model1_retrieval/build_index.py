@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from common.checkpoints import load_checkpoint
 from model1_retrieval.data import build_video_catalog, data_fingerprint, load_metadata
 from model1_retrieval.model import TwoTowerRetrieval
 
@@ -45,7 +46,7 @@ def main() -> int:
     catalog_maps_sha256 = sha256_file(catalog_map_path) if catalog_map_path.exists() else None
     device = torch.device("cuda" if torch.cuda.is_available() else
                           "mps" if hasattr(torch.backends, "mps") and torch.backends.mps.is_available() else "cpu")
-    checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
+    checkpoint = load_checkpoint(model_path, map_location="cpu")
     if checkpoint.get("dataset") != metadata.get("dataset"):
         raise ValueError("Checkpoint dataset does not match the prepared catalogue dataset")
     if checkpoint.get("data_fingerprint") != schema_fingerprint:
