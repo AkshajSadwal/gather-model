@@ -140,8 +140,16 @@ The checkpoint paths above describe local artifacts. Model weights and generated
 - The retrieval-pool and hybrid evaluators use 24-hour exposure windows. The recorded whole-window pools include later exposures. The optional prior-exposure replay requires earlier logged evidence, which is a conservative proxy for availability. Its effect on ranking has not been measured.
 - These are offline KuaiRand evaluations, not a live Instagram/Reels A/B test. The model has not been validated against real Gather user data or live Gather traffic. KuaiRand video IDs are not media URLs from the target app.
 - The evaluation is single-target-per-query over a held-out positive. Production ranking must account for pagination, already-seen videos, availability, policy/safety filtering, freshness, deduplication, and repeated requests.
-- The [KuaiRand GitHub repository](https://github.com/chongminggao/KuaiRand) describes its dataset license as CC BY-SA 4.0, while the [Zenodo dataset record](https://zenodo.org/records/10439422) lists CC BY 4.0. Confirm the applicable terms with the dataset provider before redistributing the dataset or derived row-level records. Raw and prepared datasets are not included here.
-- This repository does not include a project license file.
+
+## KuaiRand citation and licensing
+
+Please cite Chongming Gao, Shijun Li, Yuan Zhang, Jiawei Chen, Biao Li, Wenqiang Lei, Peng Jiang, and Xiangnan He, “KuaiRand: An Unbiased Sequential Recommendation Dataset with Randomly Exposed Videos,” CIKM 2022, pp. 3953–3957. [Paper DOI](https://doi.org/10.1145/3511808.3557624)
+
+Gather Model uses KuaiRand-1K from the Zenodo dataset release under CC BY 4.0. Gather Model’s pipeline filters and prepares the source logs, builds feature vocabularies and metadata, and produces evaluation summaries. The tracked vocabulary, metadata, and experiment results are outputs of that pipeline. The raw archives and prepared row-level datasets are excluded from this repository. [KuaiRand dataset release](https://zenodo.org/records/10439422) · [CC BY 4.0 terms](https://creativecommons.org/licenses/by/4.0/)
+
+The upstream KuaiRand GitHub repository uses CC BY-SA 4.0 for materials covered by its repository license. The Zenodo release lists separate terms for its deposited dataset. [Upstream KuaiRand repository](https://github.com/chongminggao/KuaiRand) · [Upstream license](https://github.com/chongminggao/KuaiRand/blob/main/LICENSE)
+
+Gather Model has no project-wide license file.
 
 ## Setup
 
